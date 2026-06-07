@@ -7,8 +7,13 @@ import { View } from 'react-native';
 import { PlayerProvider } from '../src/contexts/PlayerContext';
 import { Colors } from '../src/theme/tokens';
 import MiniPlayer from '../src/components/MiniPlayer';
+import { voiceService } from '../src/services/voiceService';
 
 export default function RootLayout() {
+  useEffect(() => {
+    voiceService.init().catch(console.error);
+  }, []);
+
   return (
     <SafeAreaProvider>
       <PlayerProvider>

@@ -2,6 +2,7 @@
 import React, { createContext, useContext, useState, useCallback, useRef, useEffect } from 'react';
 import { Audio, AVPlaybackStatus } from 'expo-av';
 import { Episode, Podcast, PlayerState } from '../types';
+import { voiceService } from '../services/voiceService';
 
 interface PlayerContextValue extends PlayerState {
   play: (episode: Episode, podcast: Podcast) => Promise<void>;
@@ -43,14 +44,43 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
   const soundRef = useRef<Audio.Sound | null>(null);
   const [state, setState] = useState<PlayerState>(defaultState);
 
-  // Configure audio session for background playback
+  // Configure audio session for background playback and recording
   useEffect(() => {
     Audio.setAudioModeAsync({
-      allowsRecordingIOS: false,
+      allowsRecordingIOS: true,
       staysActiveInBackground: true,
       playsInSilentModeIOS: true,
     });
   }, []);
+
+  // Handle voice commands
+  useEffect(() => {
+    const handleVoiceCommand = async (command: 'thamba' | 'vamos' | 'unknown') => {
+      if (command === 'thamba') {
+        console.log('Voice Command: Pause (thamba)');
+        if (soundRef.current) {
+          await soundRef.current.pauseAsync();
+        }
+        // In Phase 3 we will start recording user feedback here
+      } else if (command === 'vamos') {
+        console.log('Voice Command: Play (vamos)');
+        if (soundRef.current) {
+          await soundRef.current.playAsync();
+        }
+      }
+    };
+
+    // If an episode is active, we should be listening for voice commands
+    if (state.currentEpisode) {
+      voiceService.startListening(handleVoiceCommand);
+    } else {
+      voiceService.stopListening();
+    }
+
+    return () => {
+      voiceService.stopListening();
+    };
+  }, [state.currentEpisode]);
 
   const onPlaybackStatusUpdate = useCallback((status: AVPlaybackStatus) => {
     if (!status.isLoaded) {
