@@ -55,9 +55,9 @@ export function PlayerProvider({ children }: { children: React.ReactNode }) {
 
   // Handle voice commands
   useEffect(() => {
-    const handleVoiceCommand = async (command: 'thamba' | 'vamos' | 'unknown') => {
-      if (command === 'thamba') {
-        console.log('Voice Command: Pause (thamba)');
+    const handleVoiceCommand = async (command: 'stop' | 'vamos' | 'unknown') => {
+      if (command === 'stop') {
+        console.log('Voice Command: Pause (stop)');
         if (soundRef.current) {
           await soundRef.current.pauseAsync();
         }

@@ -1,0 +1,602 @@
+diff --git a/node_modules/react-native-vosk/android/src/main/java/com/vosk/VoskModule.kt b/node_modules/react-native-vosk/android/src/main/java/com/vosk/VoskModule.kt
+index c2c4d64..86ad51c 100644
+--- a/node_modules/react-native-vosk/android/src/main/java/com/vosk/VoskModule.kt
++++ b/node_modules/react-native-vosk/android/src/main/java/com/vosk/VoskModule.kt
+@@ -14,11 +14,20 @@ import org.vosk.Recognizer
+ import org.vosk.android.RecognitionListener
+ import org.vosk.android.SpeechService
+ import org.vosk.android.StorageService
+-import com.vosk.NativeVoskSpec
++import com.facebook.react.bridge.ReactContextBaseJavaModule
++import com.facebook.react.bridge.ReactMethod
++import android.media.AudioManager
++import android.content.Context
++import android.media.audiofx.AcousticEchoCanceler
++import android.media.audiofx.NoiseSuppressor
++import android.media.audiofx.AutomaticGainControl
++import android.media.AudioRecord
++import android.media.AudioFormat
++import android.media.MediaRecorder
+ 
+ @ReactModule(name = VoskModule.NAME)
+ class VoskModule(reactContext: ReactApplicationContext) :
+-        NativeVoskSpec(reactContext), RecognitionListener {
++        ReactContextBaseJavaModule(reactContext), RecognitionListener {
+ 
+   private var model: Model? = null
+   private var speechService: SpeechService? = null
+@@ -26,56 +35,48 @@ class VoskModule(reactContext: ReactApplicationContext) :
+   private var recognizer: Recognizer? = null
+   private var sampleRate = 16000.0f
+   private var isStopping = false
++  private var aec: AcousticEchoCanceler? = null
++  private var ns: NoiseSuppressor? = null
++  private var agc: AutomaticGainControl? = null
++  private var audioRecord: AudioRecord? = null
++  private var recordingThread: Thread? = null
++  @Volatile private var isRecording = false
+ 
+   override fun getName(): String {
+     return NAME
+   }
+ 
+   override fun onResult(hypothesis: String) {
+-    // Get text data from string object
+     val text = parseHypothesis(hypothesis)
+-
+-    // Send event if data found
+     if (!text.isNullOrEmpty()) {
+-      emitOnResult(text)
++      sendEvent("onResult", text)
+     }
+   }
+ 
+   override fun onFinalResult(hypothesis: String) {
+-    // Get text data from string object
+     val text = parseHypothesis(hypothesis)
+-
+-    // Send event if data found
+     if (!text.isNullOrEmpty()) {
+-      emitOnFinalResult(text)
++      sendEvent("onFinalResult", text)
+     }
+   }
+ 
+   override fun onPartialResult(hypothesis: String) {
+-    // Get text data from string object
+     val text = parseHypothesis(hypothesis, "partial")
+-
+-    // Send event if data found
+     if (!text.isNullOrEmpty()) {
+-      emitOnPartialResult(text)
++      sendEvent("onPartialResult", text)
+     }
+   }
+ 
+   override fun onError(e: Exception) {
+-    emitOnError(e.toString())
++    sendEvent("onError", e.toString())
+   }
+ 
+   override fun onTimeout() {
+     cleanRecognizer()
+-    emitOnTimeout()
++    sendEvent("onTimeout", null)
+   }
+ 
+-  /**
+-   * Converts hypothesis json text to the recognized text
+-   * @return the recognized text or null if something went wrong
+-   */
+   private fun parseHypothesis(hypothesis: String, key: String = "text"): String? {
+-    // Hypothesis is in the form: '{[key]: "recognized text"}'
+     try {
+       val res = JSONObject(hypothesis)
+       return res.getString(key)
+@@ -84,17 +85,11 @@ class VoskModule(reactContext: ReactApplicationContext) :
+     }
+   }
+ 
+-  /** Sends event to react native with associated data */
+   private fun sendEvent(eventName: String, data: String? = null) {
+-    // Send event
+     context?.getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter::class.java)
+             ?.emit(eventName, data)
+   }
+ 
+-  /**
+-   * Translates array of string(s) to required kaldi string format
+-   * @return the array of string(s) as a single string
+-   */
+   private fun makeGrammar(grammarArray: ReadableArray): String {
+     return grammarArray
+             .toArrayList()
+@@ -106,15 +101,14 @@ class VoskModule(reactContext: ReactApplicationContext) :
+             )
+   }
+ 
+-  override fun loadModel(path: String, promise: Promise) {
++  @ReactMethod
++  fun loadModel(path: String, promise: Promise) {
+     cleanModel()
+     try {
+       this.model = Model(path)
+       promise.resolve("Model successfully loaded")
+     } catch (e: IOException) {
+       println("Model directory does not exist at path: " + path)
+-
+-      // Load model from main app bundle
+       StorageService.unpack(
+               context,
+               path,
+@@ -130,12 +124,13 @@ class VoskModule(reactContext: ReactApplicationContext) :
+     }
+   }
+ 
+-  override fun start(options: ReadableMap?, promise: Promise) {
++  @ReactMethod
++  fun start(options: ReadableMap?, promise: Promise) {
+     if (model == null) {
+       promise.reject(IOException("Model is not loaded yet"))
+       return
+     }
+-    if (speechService != null) {
++    if (isRecording || audioRecord != null) {
+       promise.reject(IOException("Recognizer is already in use"))
+       return
+     }
+@@ -146,25 +141,129 @@ class VoskModule(reactContext: ReactApplicationContext) :
+               } else {
+                 Recognizer(model, sampleRate)
+               }
+-      speechService = SpeechService(recognizer, sampleRate)
+-      val started =
+-              if (options != null && options.hasKey("timeout") && !options.isNull("timeout")) {
+-                speechService?.startListening(this, options.getInt("timeout")) ?: false
+-              } else {
+-                speechService!!.startListening(this)
+-              }
+-      if (started) {
+-        promise.resolve("Recognizer successfully started")
+-      } else {
+-        cleanRecognizer()
+-        promise.reject(IOException("Recognizer couldn't be started"))
+-      }
+-    } catch (e: IOException) {
++      
++      startRecordingLoop()
++      enableAudioEffects()
++      promise.resolve("Recognizer successfully started")
++    } catch (e: Exception) {
+       cleanRecognizer()
+       promise.reject(e)
+     }
+   }
+ 
++  private fun startRecordingLoop() {
++    val sampleRateInt = sampleRate.toInt()
++    val minBufferSize = AudioRecord.getMinBufferSize(
++      sampleRateInt,
++      AudioFormat.CHANNEL_IN_MONO,
++      AudioFormat.ENCODING_PCM_16BIT
++    )
++    val bufferSize = if (minBufferSize > 0) minBufferSize * 2 else 4096
++
++    val record = AudioRecord(
++      MediaRecorder.AudioSource.VOICE_RECOGNITION,
++      sampleRateInt,
++      AudioFormat.CHANNEL_IN_MONO,
++      AudioFormat.ENCODING_PCM_16BIT,
++      bufferSize
++    )
++    this.audioRecord = record
++
++    if (record.state != AudioRecord.STATE_INITIALIZED) {
++      throw IOException("Failed to initialize AudioRecord")
++    }
++
++    record.startRecording()
++    isRecording = true
++
++    recordingThread = Thread(Runnable {
++      val buffer = ShortArray(1024)
++      val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
++      while (isRecording) {
++        val read = record.read(buffer, 0, buffer.size)
++        if (read > 0 && isRecording) {
++          val complete = recognizer?.acceptWaveForm(buffer, read) ?: false
++          if (complete) {
++            val result = recognizer?.result
++            if (result != null) {
++              mainHandler.post { onResult(result) }
++            }
++          } else {
++            val partial = recognizer?.partialResult
++            if (partial != null) {
++              mainHandler.post { onPartialResult(partial) }
++            }
++          }
++        }
++      }
++      
++      try {
++        if (record.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
++          record.stop()
++        }
++        record.release()
++      } catch (e: Exception) {
++        Log.e("VoskModule", "Error stopping/releasing AudioRecord in thread", e)
++      }
++
++      val finalResult = recognizer?.finalResult
++      if (finalResult != null) {
++        mainHandler.post { onFinalResult(finalResult) }
++      }
++    }, "VoskRecordingThread")
++
++    recordingThread?.start()
++  }
++
++  private fun enableAudioEffects() {
++    Thread(Runnable {
++      try {
++        Thread.sleep(800) // 800ms delay to allow AudioRecord to fully register in the system
++        val audioManager = context?.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return@Runnable
++        val configs = audioManager.activeRecordingConfigurations
++        var sessionId = -1
++        if (configs.isNotEmpty()) {
++          sessionId = configs[0].clientAudioSessionId
++        }
++        
++        if (sessionId != -1) {
++          Log.i("VoskModule", "Found active recording session ID: $sessionId after delay")
++          
++          if (AcousticEchoCanceler.isAvailable()) {
++            aec?.release()
++            aec = AcousticEchoCanceler.create(sessionId)
++            aec?.enabled = true
++            Log.i("VoskModule", "AcousticEchoCanceler enabled successfully on session $sessionId")
++          } else {
++            Log.w("VoskModule", "AcousticEchoCanceler is not available")
++          }
++
++          if (NoiseSuppressor.isAvailable()) {
++            ns?.release()
++            ns = NoiseSuppressor.create(sessionId)
++            ns?.enabled = true
++            Log.i("VoskModule", "NoiseSuppressor enabled successfully on session $sessionId")
++          } else {
++            Log.w("VoskModule", "NoiseSuppressor is not available")
++          }
++
++          if (AutomaticGainControl.isAvailable()) {
++            agc?.release()
++            agc = AutomaticGainControl.create(sessionId)
++            agc?.enabled = true
++            Log.i("VoskModule", "AutomaticGainControl enabled successfully on session $sessionId")
++          } else {
++            Log.w("VoskModule", "AutomaticGainControl is not available")
++          }
++        } else {
++          Log.w("VoskModule", "No active recording configuration found after delay")
++        }
++      } catch (e: Exception) {
++        Log.e("VoskModule", "Error enabling audio effects in thread", e)
++      }
++    }, "VoskAudioEffectsThread").start()
++  }
++
+   private fun cleanRecognizer() {
+     synchronized(this) {
+       if (isStopping) {
+@@ -172,15 +271,44 @@ class VoskModule(reactContext: ReactApplicationContext) :
+       }
+       isStopping = true
+       try {
+-        speechService?.let {
+-          it.stop()
+-          it.shutdown()
+-          speechService = null
+-        }
+-        recognizer?.let {
+-          it.close()
+-          recognizer = null
+-        }
++         isRecording = false
++         
++         recordingThread?.join(1000)
++         recordingThread = null
++
++         audioRecord?.let {
++           try {
++             if (it.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
++               it.stop()
++             }
++             it.release()
++           } catch (e: Exception) {
++             Log.e("VoskModule", "Error releasing AudioRecord during cleanup", e)
++           }
++           audioRecord = null
++         }
++
++         aec?.let {
++           try { it.enabled = false; it.release() } catch(e: Exception) {}
++           aec = null
++         }
++         ns?.let {
++           try { it.enabled = false; it.release() } catch(e: Exception) {}
++           ns = null
++         }
++         agc?.let {
++           try { it.enabled = false; it.release() } catch(e: Exception) {}
++           agc = null
++         }
++         speechService?.let {
++           it.stop()
++           it.shutdown()
++           speechService = null
++         }
++         recognizer?.let {
++           it.close()
++           recognizer = null
++         }
+       } catch (e: Exception) {
+         Log.w(NAME, "Error during cleanup in cleanRecognizer", e)
+       } finally {
+@@ -202,20 +330,24 @@ class VoskModule(reactContext: ReactApplicationContext) :
+     }
+   }
+ 
+-  override fun stop() {
++  @ReactMethod
++  fun stop() {
+     cleanRecognizer()
+   }
+ 
+-  override fun unload() {
++  @ReactMethod
++  fun unload() {
+     cleanRecognizer()
+     cleanModel()
+   }
+ 
+-  override fun addListener(type: String?) {
++  @ReactMethod
++  fun addListener(type: String?) {
+     // Keep: Required for RN built in Event Emitter Calls.
+   }
+ 
+-  override fun removeListeners(count: Double): Unit {
++  @ReactMethod
++  fun removeListeners(count: Double) {
+     // Keep: Required for RN built in Event Emitter Calls.
+   }
+ 
+diff --git a/node_modules/react-native-vosk/android/src/main/java/com/vosk/VoskPackage.kt b/node_modules/react-native-vosk/android/src/main/java/com/vosk/VoskPackage.kt
+index e064517..2f0aa9f 100644
+--- a/node_modules/react-native-vosk/android/src/main/java/com/vosk/VoskPackage.kt
++++ b/node_modules/react-native-vosk/android/src/main/java/com/vosk/VoskPackage.kt
+@@ -1,33 +1,16 @@
+ package com.vosk
+ 
+-import com.facebook.react.BaseReactPackage
++import com.facebook.react.ReactPackage
+ import com.facebook.react.bridge.NativeModule
+ import com.facebook.react.bridge.ReactApplicationContext
+-import com.facebook.react.module.model.ReactModuleInfo
+-import com.facebook.react.module.model.ReactModuleInfoProvider
+-import java.util.HashMap
++import com.facebook.react.uimanager.ViewManager
+ 
+-class VoskPackage : BaseReactPackage() {
+-  override fun getModule(name: String, reactContext: ReactApplicationContext): NativeModule? {
+-    return if (name == VoskModule.NAME) {
+-      VoskModule(reactContext)
+-    } else {
+-      null
+-    }
++class VoskPackage : ReactPackage {
++  override fun createNativeModules(reactContext: ReactApplicationContext): List<NativeModule> {
++    return listOf(VoskModule(reactContext))
+   }
+ 
+-  override fun getReactModuleInfoProvider(): ReactModuleInfoProvider {
+-    return ReactModuleInfoProvider {
+-      val moduleInfos: MutableMap<String, ReactModuleInfo> = HashMap()
+-      moduleInfos[VoskModule.NAME] = ReactModuleInfo(
+-        VoskModule.NAME,
+-        VoskModule.NAME,
+-        false,  // canOverrideExistingModule
+-        false,  // needsEagerInit
+-        false,  // isCxxModule
+-        true // isTurboModule
+-      )
+-      moduleInfos
+-    }
++  override fun createViewManagers(reactContext: ReactApplicationContext): List<ViewManager<*, *>> {
++    return emptyList()
+   }
+ }
+diff --git a/node_modules/react-native-vosk/src/NativeVosk.ts b/node_modules/react-native-vosk/src/NativeVosk.ts
+index fe1dce5..ae748c6 100644
+--- a/node_modules/react-native-vosk/src/NativeVosk.ts
++++ b/node_modules/react-native-vosk/src/NativeVosk.ts
+@@ -1,33 +1,16 @@
+-import type { TurboModule, CodegenTypes } from 'react-native';
+-import { TurboModuleRegistry } from 'react-native';
++import { NativeModules } from 'react-native';
++
++const { Vosk } = NativeModules;
++
++if (!Vosk) {
++  throw new Error(
++    'react-native-vosk: NativeModule "Vosk" is null. Make sure the native module is properly linked.'
++  );
++}
+ 
+ export type VoskOptions = {
+-  /**
+-   * Set of phrases the recognizer will seek on which is the closest one from
+-   * the record, add `"[unk]"` to the set to recognize phrases striclty.
+-   */
+   grammar?: string[];
+-  /**
+-   * Timeout in milliseconds to listen.
+-   */
+   timeout?: number;
+ };
+ 
+-export interface Spec extends TurboModule {
+-  loadModel: (path: string) => Promise<void>;
+-  unload: () => void;
+-
+-  start: (options?: VoskOptions) => Promise<void>;
+-  stop: () => void;
+-
+-  addListener: (eventType: string) => void;
+-  removeListeners: (count: number) => void;
+-
+-  readonly onResult: CodegenTypes.EventEmitter<string>;
+-  readonly onPartialResult: CodegenTypes.EventEmitter<string>;
+-  readonly onFinalResult: CodegenTypes.EventEmitter<string>;
+-  readonly onError: CodegenTypes.EventEmitter<string>;
+-  readonly onTimeout: CodegenTypes.EventEmitter<void>;
+-}
+-
+-export default TurboModuleRegistry.getEnforcing<Spec>('Vosk');
++export default Vosk;
+diff --git a/node_modules/react-native-vosk/src/index.ts b/node_modules/react-native-vosk/src/index.ts
+index a9a83b1..c20ae4e 100644
+--- a/node_modules/react-native-vosk/src/index.ts
++++ b/node_modules/react-native-vosk/src/index.ts
+@@ -1,15 +1,10 @@
+-import { PermissionsAndroid, Platform } from 'react-native';
++import { PermissionsAndroid, Platform, NativeEventEmitter } from 'react-native';
+ import Vosk, { type VoskOptions } from './NativeVosk';
+ 
++const VoskEmitter = new NativeEventEmitter(Vosk);
++
+ /**
+  * Loads the model from specified path
+- *
+- * @param path - Path of the model.
+- * @returns A promise that resolves when the model is loaded
+- * @example
+- *   loadModel('model-fr-fr').then(() => {
+- *      setLoaded(true);
+- *   });
+  */
+ export function loadModel(path: string) {
+   return Vosk.loadModel(path);
+@@ -17,12 +12,6 @@ export function loadModel(path: string) {
+ 
+ /**
+  * Unloads the model, also stops the recognizer.
+- *
+- * @example
+- *   unload().then(() => {
+- *      setLoaded(false);
+- *   });
+- * @returns A promise that resolves when the model is unloaded
+  */
+ export function unload() {
+   return Vosk.unload();
+@@ -30,8 +19,6 @@ export function unload() {
+ 
+ /**
+  * Requests record permission on Android.
+- *
+- * @returns true if permission is granted, false otherwise
+  * @private
+  */
+ async function requestRecordPermission() {
+@@ -44,16 +31,6 @@ async function requestRecordPermission() {
+ 
+ /**
+  * Asks for recording permissions then starts the recognizer.
+- *
+- * @param options - Optional settings for the recognizer.
+- * @returns A promise that resolves when the recognizer has started
+- * @example
+- *   start().then(() => console.log("Recognizer started"));
+- *
+- *   start({
+- *      grammar: ['cool', 'application', '[unk]'],
+- *      timeout: 5000,
+- *   }).catch(e => console.log(e));
+  */
+ export function start(options?: VoskOptions) {
+   return requestRecordPermission().then((granted) => {
+@@ -63,11 +40,7 @@ export function start(options?: VoskOptions) {
+ }
+ 
+ /**
+- * Stops the recognizer. Listener should receive final result if there is any.
+- *
+- * @example
+- *   stop();
+- * @returns void
++ * Stops the recognizer.
+  */
+ export function stop() {
+   return Vosk.stop();
+@@ -75,46 +48,35 @@ export function stop() {
+ 
+ /**
+  * Event listener for error event
+- *
+- * @param cb - Callback to be called on error event
+- * @returns A subscription to the event
+  */
+ export function onError(cb: (e: any) => void) {
+-  return Vosk.onError(cb);
++  return VoskEmitter.addListener('onError', cb);
+ }
+ 
+-/** Event listener for timeout event
+- *
+- * @param cb - Callback to be called on timeout event
+- * @returns A subscription to the event
++/**
++ * Event listener for timeout event
+  */
+ export function onTimeout(cb: () => void) {
+-  return Vosk.onTimeout(cb);
++  return VoskEmitter.addListener('onTimeout', cb);
+ }
+ 
+-/** Event listener for partial result event
+- *
+- * @param cb - Callback to be called on partial result event
+- * @returns A subscription to the event
++/**
++ * Event listener for partial result event
+  */
+ export function onPartialResult(cb: (e: string) => void) {
+-  return Vosk.onPartialResult(cb);
++  return VoskEmitter.addListener('onPartialResult', cb);
+ }
+ 
+-/** Event listener for final result event
+- *
+- * @param cb - Callback to be called on final result event
+- * @returns A subscription to the event
++/**
++ * Event listener for final result event
+  */
+ export function onFinalResult(cb: (e: string) => void) {
+-  return Vosk.onFinalResult(cb);
++  return VoskEmitter.addListener('onFinalResult', cb);
+ }
+ 
+-/** Event listener for result event
+- *
+- * @param cb - Callback to be called on result event
+- * @returns A subscription to the event
++/**
++ * Event listener for result event
+  */
+ export function onResult(cb: (e: string) => void) {
+-  return Vosk.onResult(cb);
++  return VoskEmitter.addListener('onResult', cb);
+ }

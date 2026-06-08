@@ -9,7 +9,7 @@ const MODEL_DIR_NAME = 'vosk-model-small-en-us-0.15';
 const ZIP_FILE_PATH = `${FileSystem.documentDirectory}model.zip`;
 const MODEL_DIR_PATH = `${FileSystem.documentDirectory}${MODEL_DIR_NAME}`;
 
-export type VoiceEvent = 'thamba' | 'vamos' | 'unknown';
+export type VoiceEvent = 'stop' | 'vamos' | 'unknown';
 
 class VoiceService {
   private isLoaded: boolean = false;
@@ -86,11 +86,11 @@ class VoiceService {
     try {
       // Start recognizer with specific grammar
       await start({
-        grammar: ['thamba', 'vamos', '[unk]'],
+        grammar: ['stop', 'vamos', '[unk]'],
       });
       
       this.isListening = true;
-      console.log('Voice recognition started. Listening for "thamba" and "vamos"...');
+      console.log('Voice recognition started. Listening for "stop" and "vamos"...');
 
       this.resultEventSubscriber = onResult((res: string) => {
         console.log('Vosk heard:', res);
@@ -98,15 +98,15 @@ class VoiceService {
           const parsed = JSON.parse(res);
           const text = parsed.text || '';
           
-          if (text.includes('thamba')) {
-            this.onResultCallback?.('thamba');
+          if (text.includes('stop')) {
+            this.onResultCallback?.('stop');
           } else if (text.includes('vamos')) {
             this.onResultCallback?.('vamos');
           }
         } catch (e) {
           // Fallback if res is just a string and not JSON
-          if (res.includes('thamba')) {
-            this.onResultCallback?.('thamba');
+          if (res.includes('stop')) {
+            this.onResultCallback?.('stop');
           } else if (res.includes('vamos')) {
             this.onResultCallback?.('vamos');
           }
